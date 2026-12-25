@@ -7,6 +7,7 @@ using System.Text.Json.Nodes;
 using System.Threading;
 using System.Threading.Tasks;
 using Emby.Plugin.MDBList.Api;
+using Emby.Plugin.MDBList.Api.Models;
 using Emby.Plugin.MDBList.Library;
 using MediaBrowser.Model.Logging;
 
@@ -36,10 +37,24 @@ public class SyncPayloadBuilder
     /// <summary>Trip threshold = max(this, knownCount * RemovalMaxFraction).</summary>
     internal const int RemovalMinBatch = 15;
 
+    /// <summary>
+    /// The fewest implausible episodes one show season must leave in sync
+    /// state before they're taken for a misparsed range and dropped without a
+    /// removal -- see <see cref="FindPhantomKeys"/>.
+    /// </summary>
+    internal const int PhantomRunMin = 100;
+
     private static readonly JsonSerializerOptions IdsSerializerOptions = new()
     {
         DefaultIgnoreCondition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull,
     };
+
+    /// <summary>
+    /// How long items gone from the library count as possibly an offline drive
+    /// (see <see cref="MissingItems.RecentlyGone"/>); after that they're
+    /// taken as deleted, so they don't hold back removals for good.
+    /// </summary>
+    internal static readonly TimeSpan RecentlyGoneWindow = TimeSpan.FromDays(3);
 
     private readonly MDBListApiClient _apiClient;
     private readonly SyncStateStore _stateStore;
@@ -73,6 +88,7 @@ public class SyncPayloadBuilder
     /// <param name="getValue">Extracts the value to send for one item.</param>
     /// <param name="cancellationToken">The cancellation token.</param>
     /// <param name="addFields">Optional: adds further fields to an item's entry (e.g. collection media info).</param>
+    /// <param name="trackUnmatched">Whether to record which items MDBList answers not_found for (see <see cref="SyncStateStore.UpdateUnmatchedAsync"/>).</param>
     /// <returns>A task representing the asynchronous operation.</returns>
     public async Task PushItemsAsync(
         Guid userId,
@@ -83,7 +99,8 @@ public class SyncPayloadBuilder
         IReadOnlyCollection<KnownSyncItem> items,
         Func<KnownSyncItem, JsonNode?> getValue,
         CancellationToken cancellationToken,
-        Action<KnownSyncItem, JsonObject>? addFields = null)
+        Action<KnownSyncItem, JsonObject>? addFields = null,
+        bool trackUnmatched = false)
     {
         var movieEntries = items.Where(item => item.Type == "movie").ToList();
         foreach (var batch in Chunk(movieEntries))
@@ -97,19 +114,105 @@ public class SyncPayloadBuilder
                 movies.Add(entry);
             }
 
-            await _apiClient.PushSyncItemsAsync(accessToken, endpoint, new JsonObject { ["movies"] = movies }, cancellationToken)
+            var body = await _apiClient.PushSyncItemsAsync(accessToken, endpoint, new JsonObject { ["movies"] = movies }, cancellationToken)
                 .ConfigureAwait(false);
-            await PersistPushedChunkAsync(userId, category, batch, cancellationToken).ConfigureAwait(false);
+            await PersistPushedChunkAsync(userId, category, batch, trackUnmatched ? body : null, cancellationToken).ConfigureAwait(false);
         }
 
         var episodeEntries = items.Where(item => item.Type == "episode").ToList();
         foreach (var batch in Chunk(episodeEntries))
         {
             var shows = BuildShowsPayload(batch, fieldName, getValue, addFields);
-            await _apiClient.PushSyncItemsAsync(accessToken, endpoint, new JsonObject { ["shows"] = shows }, cancellationToken)
+            var body = await _apiClient.PushSyncItemsAsync(accessToken, endpoint, new JsonObject { ["shows"] = shows }, cancellationToken)
                 .ConfigureAwait(false);
-            await PersistPushedChunkAsync(userId, category, batch, cancellationToken).ConfigureAwait(false);
+            await PersistPushedChunkAsync(userId, category, batch, trackUnmatched ? body : null, cancellationToken).ConfigureAwait(false);
         }
+    }
+
+    /// <summary>
+    /// The canonical ids of a pushed chunk's items that MDBList's reply lists
+    /// under not_found: movies by any shared id, episodes by show id with
+    /// season and number, or their whole show or season.
+    /// </summary>
+    /// <param name="body">The push response body.</param>
+    /// <param name="chunk">The items pushed.</param>
+    /// <returns>The canonical ids MDBList couldn't identify.</returns>
+    internal static HashSet<string> NotFoundKeys(string? body, IReadOnlyCollection<KnownSyncItem> chunk)
+    {
+        var keys = new HashSet<string>(StringComparer.Ordinal);
+        JsonObject? notFound;
+        try
+        {
+            notFound = string.IsNullOrEmpty(body) ? null : (JsonNode.Parse(body) as JsonObject)?["not_found"] as JsonObject;
+        }
+        catch (JsonException)
+        {
+            return keys;
+        }
+
+        if (notFound is null)
+        {
+            return keys;
+        }
+
+        static IEnumerable<JsonObject> Entries(JsonObject notFound, string name) =>
+            (notFound[name] as JsonArray)?.OfType<JsonObject>() ?? [];
+
+        foreach (var item in chunk)
+        {
+            bool hit;
+            if (item.Type == "movie")
+            {
+                hit = Entries(notFound, "movies").Any(entry => IdsOverlap(item.Ids, entry["ids"]));
+            }
+            else
+            {
+                hit = Entries(notFound, "shows").Any(entry => IdsOverlap(item.Ids, entry["ids"]))
+                    || Entries(notFound, "seasons").Any(entry =>
+                        IdsOverlap(item.Ids, entry["show"]?["ids"]) && NumberOf(entry["number"]) == item.Season)
+                    || Entries(notFound, "episodes").Any(entry =>
+                        IdsOverlap(item.Ids, entry["show"]?["ids"]) && NumberOf(entry["season"]) == item.Season && NumberOf(entry["number"]) == item.Episode);
+            }
+
+            var key = hit ? CanonicalKeyOf(item) : null;
+            if (key is not null)
+            {
+                keys.Add(key);
+            }
+        }
+
+        return keys;
+    }
+
+    private static bool IdsOverlap(MediaIds ids, JsonNode? other)
+    {
+        if (other is not JsonObject remote)
+        {
+            return false;
+        }
+
+        (string Name, string? Value)[] local =
+        [
+            ("imdb", ids.Imdb),
+            ("tmdb", ids.Tmdb?.ToString(CultureInfo.InvariantCulture)),
+            ("tvdb", ids.Tvdb?.ToString(CultureInfo.InvariantCulture)),
+            ("trakt", ids.Trakt?.ToString(CultureInfo.InvariantCulture)),
+            ("mdblist", ids.Mdblist),
+            ("kitsu", ids.Kitsu?.ToString(CultureInfo.InvariantCulture)),
+        ];
+        return local.Any(id => id.Value is not null && ValueOf(remote[id.Name]) == id.Value);
+    }
+
+    private static string? ValueOf(JsonNode? node)
+    {
+        return node is JsonValue value
+            ? value.GetValueKind() == JsonValueKind.String ? value.GetValue<string>() : value.ToJsonString()
+            : null;
+    }
+
+    private static int? NumberOf(JsonNode? node)
+    {
+        return int.TryParse(ValueOf(node), NumberStyles.Integer, CultureInfo.InvariantCulture, out var number) ? number : null;
     }
 
     /// <summary>
@@ -196,7 +299,12 @@ public class SyncPayloadBuilder
 
     /// <summary>
     /// The remembered keys that are gone from the current state and that
-    /// <paramref name="isPhantom"/> flags as impossible.
+    /// <paramref name="isPhantom"/> flags as impossible, counted per show
+    /// season: only a season with at least <see cref="PhantomRunMin"/> of them
+    /// is dropped. A misparsed range leaves a long run of numbers; real
+    /// episodes deleted past the season's local end are far fewer, and are
+    /// left to the diff to remove from MDBList (a removal of one MDBList never
+    /// stored is harmless).
     /// </summary>
     /// <param name="known">The remembered items.</param>
     /// <param name="currentItems">The current state.</param>
@@ -207,19 +315,26 @@ public class SyncPayloadBuilder
         IReadOnlyDictionary<string, KnownSyncItem> currentItems,
         Func<KnownSyncItem, bool> isPhantom)
     {
-        var keys = new List<string>();
+        var bySeason = new Dictionary<string, List<string>>(StringComparer.Ordinal);
         foreach (var (key, item) in known)
         {
             if (!currentItems.ContainsKey(key) && isPhantom(item))
             {
+                var season = ItemKeys.CanonicalEpisodeKey(item.Ids, item.Season, 0) ?? key;
+                if (!bySeason.TryGetValue(season, out var keys))
+                {
+                    keys = new List<string>();
+                    bySeason[season] = keys;
+                }
+
                 keys.Add(key);
             }
         }
 
-        return keys;
+        return bySeason.Values.Where(keys => keys.Count >= PhantomRunMin).SelectMany(keys => keys).ToList();
     }
 
-    private async Task PersistPushedChunkAsync(Guid userId, SyncCategory category, IReadOnlyCollection<KnownSyncItem> chunk, CancellationToken cancellationToken)
+    private async Task PersistPushedChunkAsync(Guid userId, SyncCategory category, IReadOnlyCollection<KnownSyncItem> chunk, string? trackedBody, CancellationToken cancellationToken)
     {
         var upserts = new Dictionary<string, KnownSyncItem>(StringComparer.Ordinal);
         foreach (var item in chunk)
@@ -234,6 +349,14 @@ public class SyncPayloadBuilder
         if (upserts.Count > 0)
         {
             await _stateStore.MergeKnownItemsAsync(userId, category, upserts, [], cancellationToken).ConfigureAwait(false);
+        }
+
+        if (trackedBody is not null && upserts.Count > 0)
+        {
+            // Recorded as pushed either way, so it isn't re-sent every sync
+            var unmatched = NotFoundKeys(trackedBody, chunk);
+            var found = upserts.Keys.Where(key => !unmatched.Contains(key)).ToList();
+            await _stateStore.UpdateUnmatchedAsync(userId, category, unmatched, found, cancellationToken).ConfigureAwait(false);
         }
     }
 
@@ -308,6 +431,19 @@ public class SyncPayloadBuilder
     /// MDBList never stored them -- so they neither flood the removal push
     /// nor keep tripping the removal circuit-breaker on every run.
     /// </param>
+    /// <param name="findInLibrary">
+    /// Optional: looks up a remembered item in the library by any of its ids.
+    /// A title still current under another key (e.g. its metadata gained a
+    /// TMDb id) is never removed: only its old key is forgotten.
+    /// </param>
+    /// <param name="keepDeleted">
+    /// For watched and ratings: an item that's gone from the library is never
+    /// removed from MDBList, as deleting a file doesn't undo having watched or
+    /// rated it. It stays in sync state marked as missing: if it returns
+    /// unchanged (an offline drive) nothing is sent, and if it returns
+    /// unwatched (a new copy) that isn't taken for an unwatch. False
+    /// (collection), an item gone from the library is a removal.
+    /// </param>
     /// <returns>How many items were pushed as added/removed/skipped.</returns>
     public async Task<PushResult> DiffAndReconcileAsync(
         Guid userId,
@@ -318,7 +454,9 @@ public class SyncPayloadBuilder
         Func<KnownSyncItem, KnownSyncItem, bool>? valueChanged,
         CancellationToken cancellationToken,
         bool allowRemovals = false,
-        Func<KnownSyncItem, bool>? isPhantom = null)
+        Func<KnownSyncItem, bool>? isPhantom = null,
+        Func<KnownSyncItem, SnapshotItem?>? findInLibrary = null,
+        bool keepDeleted = false)
     {
         var known = await _stateStore.GetKnownItemsAsync(userId, category, cancellationToken).ConfigureAwait(false);
 
@@ -344,13 +482,32 @@ public class SyncPayloadBuilder
             }
         }
 
-        var toRemove = new List<KnownSyncItem>();
-        foreach (var (key, item) in known)
+        var missing = SplitMissing(known, currentItems, findInLibrary, keepDeleted, DateTime.UtcNow);
+        var toRemove = missing.ToRemove;
+        var knownCount = known.Count - missing.LongGone;
+        var threshold = Math.Max(RemovalMinBatch, (int)(knownCount * RemovalMaxFraction));
+
+        if (missing.RecentlyGone > threshold)
         {
-            if (!currentItems.ContainsKey(key))
+            // Part of the library may be offline: an item that only matches
+            // another, unwatched copy wasn't cleared (see below)
+            foreach (var key in missing.Marked.Where(m => m.Value.RemovalPending).Select(m => m.Key).ToList())
             {
-                toRemove.Add(item);
+                missing.Marked.Remove(key);
             }
+        }
+
+        if (missing.Marked.Count > 0 || missing.Forget.Count > 0)
+        {
+            await _stateStore.MergeKnownItemsAsync(userId, category, missing.Marked, missing.Forget, cancellationToken).ConfigureAwait(false);
+        }
+
+        if (missing.NewlyGone > 0)
+        {
+            _logger.Info(
+                "MDBList Sync: {0} - {1} items are no longer in the library; MDBList keeps them",
+                category,
+                missing.NewlyGone);
         }
 
         if (toAdd.Count > 0)
@@ -358,11 +515,18 @@ public class SyncPayloadBuilder
             await pushAdd(toAdd).ConfigureAwait(false);
         }
 
+        if (missing.Rekeyed.Count > 0)
+        {
+            // Only now that the new keys are recorded: a failed push must
+            // leave one of them known, or a later unwatch would be lost
+            await _stateStore.MergeKnownItemsAsync(userId, category, new Dictionary<string, KnownSyncItem>(), missing.Rekeyed, cancellationToken)
+                .ConfigureAwait(false);
+        }
+
         var pushedRemove = 0;
         var skippedRemove = 0;
         if (toRemove.Count > 0)
         {
-            var threshold = Math.Max(RemovalMinBatch, (int)(known.Count * RemovalMaxFraction));
             if (!allowRemovals)
             {
                 // Routine, not suspicious -- this call site's trigger
@@ -374,7 +538,22 @@ public class SyncPayloadBuilder
                     category,
                     toRemove.Count);
             }
-            else if (currentItems.Count == 0 && known.Count > threshold)
+            else if (missing.RecentlyGone > threshold)
+            {
+                // Part of the library may be offline, so what's left of it
+                // isn't trusted either: an item can match another, unwatched
+                // copy of the title.
+                skippedRemove = toRemove.Count;
+                _logger.Warn(
+                    "MDBList Sync: {0} removal skipped ({1} items) - {2} of {3} known items went missing "
+                        + "from the library lately (threshold {4}); it may be incomplete",
+                    category,
+                    toRemove.Count,
+                    missing.RecentlyGone,
+                    knownCount,
+                    threshold);
+            }
+            else if (currentItems.Count == 0 && knownCount > threshold)
             {
                 // Extra guard ahead of the magnitude check below, tied to
                 // the same threshold rather than an absolute veto: a
@@ -390,7 +569,7 @@ public class SyncPayloadBuilder
                     "MDBList Sync: {0} removal skipped - current-items read is empty while {1} known items are on file "
                         + "(threshold {2}); treating as an unreliable read rather than a real removal",
                     category,
-                    known.Count,
+                    knownCount,
                     threshold);
             }
             else if (toRemove.Count > threshold)
@@ -403,7 +582,7 @@ public class SyncPayloadBuilder
                         + "(threshold {3}); local library may be incomplete",
                     category,
                     toRemove.Count,
-                    known.Count,
+                    knownCount,
                     threshold);
             }
             else
@@ -414,6 +593,129 @@ public class SyncPayloadBuilder
         }
 
         return new PushResult { PushedAdd = toAdd.Count, PushedRemove = pushedRemove, SkippedRemove = skippedRemove };
+    }
+
+    /// <summary>
+    /// Sorts out the remembered items missing from the current state.
+    /// </summary>
+    /// <param name="known">The remembered items.</param>
+    /// <param name="currentItems">The current state.</param>
+    /// <param name="findInLibrary">See <see cref="DiffAndReconcileAsync"/>.</param>
+    /// <param name="keepDeleted">Whether MDBList keeps an item that is gone from the library.</param>
+    /// <param name="now">The current time, UTC.</param>
+    /// <returns>What to do with each.</returns>
+    internal static MissingItems SplitMissing(
+        IReadOnlyDictionary<string, KnownSyncItem> known,
+        IReadOnlyDictionary<string, KnownSyncItem> currentItems,
+        Func<KnownSyncItem, SnapshotItem?>? findInLibrary,
+        bool keepDeleted,
+        DateTime now)
+    {
+        var result = new MissingItems();
+        var recentFrom = Timestamp(now - RecentlyGoneWindow);
+        foreach (var (key, item) in known)
+        {
+            if (currentItems.ContainsKey(key))
+            {
+                if (item.MissingSince is not null || item.RemovalPending)
+                {
+                    result.Marked[key] = item.WithMarks(null, false);
+                }
+
+                continue;
+            }
+
+            var match = findInLibrary?.Invoke(item);
+            if (match is not null && IsSameTitle(item, match)
+                && LibraryKeyOf(match) is { } libraryKey && currentItems.ContainsKey(libraryKey))
+            {
+                result.Rekeyed.Add(key);
+            }
+            else if (!keepDeleted || item.RemovalPending)
+            {
+                result.ToRemove.Add(item);
+            }
+            else if (match is null)
+            {
+                if (item.MissingSince is null)
+                {
+                    result.Marked[key] = item.WithMarks(Timestamp(now), false);
+                    result.NewlyGone++;
+                }
+
+                if (item.MissingSince is null || string.CompareOrdinal(item.MissingSince, recentFrom) >= 0)
+                {
+                    result.RecentlyGone++;
+                }
+                else
+                {
+                    result.LongGone++;
+                }
+            }
+            else if (item.MissingSince is not null)
+            {
+                // Deleted, and back as a new copy that was never watched
+                result.Forget.Add(key);
+            }
+            else
+            {
+                result.Marked[key] = item.WithMarks(null, true);
+                result.ToRemove.Add(item);
+            }
+        }
+
+        return result;
+    }
+
+    // Fixed format, so timestamps compare as text
+    private static string Timestamp(DateTime value)
+    {
+        return value.ToString("yyyy-MM-ddTHH:mm:ssZ", CultureInfo.InvariantCulture);
+    }
+
+    /// <summary>
+    /// Whether MDBList took the remembered item for the title the library has
+    /// now. It identifies an episode by its own ids first, and a movie or show
+    /// by the first of the ids below it was sent, so only a different value
+    /// there (a wrong match corrected since) means another title.
+    /// </summary>
+    private static bool IsSameTitle(KnownSyncItem item, SnapshotItem match)
+    {
+        if (item.EpisodeIds is { } known && match.EpisodeIds is { } current
+            && ((known.Tmdb is not null && known.Tmdb == current.Tmdb) || (known.Tvdb is not null && known.Tvdb == current.Tvdb)))
+        {
+            return true;
+        }
+
+        var (sent, now) = (item.Ids, match.Ids);
+        if (!string.IsNullOrEmpty(sent.Mdblist))
+        {
+            return string.IsNullOrEmpty(now.Mdblist) || sent.Mdblist == now.Mdblist;
+        }
+
+        if (!string.IsNullOrEmpty(sent.Imdb))
+        {
+            return string.IsNullOrEmpty(now.Imdb) || sent.Imdb == now.Imdb;
+        }
+
+        if (sent.Tmdb is not null)
+        {
+            return now.Tmdb is null || sent.Tmdb == now.Tmdb;
+        }
+
+        if (sent.Trakt is not null)
+        {
+            return now.Trakt is null || sent.Trakt == now.Trakt;
+        }
+
+        return true;
+    }
+
+    private static string? LibraryKeyOf(SnapshotItem item)
+    {
+        return item.Type == "movie"
+            ? ItemKeys.CanonicalMovieKey(item.Ids)
+            : ItemKeys.CanonicalEpisodeKey(item.Ids, item.Season, item.EpisodeNumber);
     }
 
     /// <summary>

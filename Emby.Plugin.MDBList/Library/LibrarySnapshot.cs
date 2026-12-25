@@ -189,6 +189,51 @@ public class LibrarySnapshot
         return ItemKeys.FindEpisodeMatch(_episodeIndex, showIds, season, episode, episodeIds);
     }
 
+    /// <summary>
+    /// Looks up an item remembered in sync state.
+    /// </summary>
+    /// <param name="item">The remembered item.</param>
+    /// <returns>The matched item, or null if it's no longer in the library.</returns>
+    internal SnapshotItem? Find(Sync.KnownSyncItem item)
+    {
+        return item.Type == "movie"
+            ? FindMovie(item.Ids)
+            : FindEpisode(item.Ids, item.Season, item.Episode, item.EpisodeIds);
+    }
+
+    /// <summary>
+    /// Adds one item, indexed by its ids -- for tests, which can't build a
+    /// snapshot from a live library.
+    /// </summary>
+    /// <param name="record">The item.</param>
+    internal void AddForTests(SnapshotItem record)
+    {
+        if (record.Type == "movie")
+        {
+            _movies.Add(record);
+            foreach (var key in ItemKeys.AllMovieIndexKeys(record.Ids))
+            {
+                _movieIndex[key] = record;
+            }
+
+            return;
+        }
+
+        _episodes.Add(record);
+        foreach (var key in ItemKeys.AllEpisodeIndexKeys(record.Ids, record.Season, record.EpisodeNumber))
+        {
+            _episodeIndex[key] = record;
+        }
+
+        if (record.EpisodeIds is not null)
+        {
+            foreach (var key in ItemKeys.AllEpisodeIdIndexKeys(record.EpisodeIds))
+            {
+                _episodeIndex[key] = record;
+            }
+        }
+    }
+
     private void AddMovies(ILibraryManager libraryManager, IUserDataManager userDataManager, User user)
     {
         var query = new InternalItemsQuery
@@ -218,6 +263,7 @@ public class LibrarySnapshot
                 Played = userData?.Played ?? false,
                 PlayCount = userData?.PlayCount ?? 0,
                 LastPlayedDate = userData?.LastPlayedDate,
+                PlaybackPositionTicks = userData?.PlaybackPositionTicks ?? 0,
                 Rating = userData?.Rating,
                 DateCreated = item.DateCreated,
                 DateLastSaved = item.DateLastSaved,
@@ -297,6 +343,7 @@ public class LibrarySnapshot
                     Played = userData?.Played ?? false,
                     PlayCount = userData?.PlayCount ?? 0,
                     LastPlayedDate = userData?.LastPlayedDate,
+                PlaybackPositionTicks = userData?.PlaybackPositionTicks ?? 0,
                     Rating = userData?.Rating,
                     DateCreated = episode.DateCreated,
                     DateLastSaved = episode.DateLastSaved,

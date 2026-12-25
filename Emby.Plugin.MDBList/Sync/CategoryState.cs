@@ -1,3 +1,4 @@
+using System;
 using System.Collections.Generic;
 
 namespace Emby.Plugin.MDBList.Sync;
@@ -26,4 +27,17 @@ public class CategoryState
     /// canonical id (see <see cref="Library.ItemKeys"/>).
     /// </summary>
     public Dictionary<string, KnownSyncItem> KnownItems { get; } = new();
+
+    /// <summary>
+    /// Gets the items a pull couldn't apply, keyed by canonical id, for the
+    /// next pull to retry on their own.
+    /// </summary>
+    public Dictionary<string, RetryItem> RetryItems { get; } = new();
+
+    /// <summary>
+    /// Gets the canonical ids of items MDBList answered not_found for when
+    /// they were pushed: it can't list them, so their absence from its list
+    /// says nothing.
+    /// </summary>
+    public HashSet<string> Unmatched { get; } = new(StringComparer.Ordinal);
 }

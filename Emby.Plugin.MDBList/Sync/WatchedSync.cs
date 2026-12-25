@@ -82,18 +82,21 @@ public class WatchedSync
     /// <returns>How many items were pushed as added/removed/skipped.</returns>
     public async Task<PushResult> PushAsync(Guid userId, string accessToken, LibrarySnapshot snapshot, bool allowRemovals, CancellationToken cancellationToken)
     {
-        var current = CurrentWatchedItems(snapshot);
+        var known = await _stateStore.GetKnownItemsAsync(userId, Category, cancellationToken).ConfigureAwait(false);
+        var current = CurrentWatchedItems(snapshot, known);
 
         return await _payloadBuilder.DiffAndReconcileAsync(
             userId,
             Category,
             current,
-            items => _payloadBuilder.PushItemsAsync(userId, Category, accessToken, Endpoint, FieldName, items, GetWatchedAtValue, cancellationToken),
+            items => _payloadBuilder.PushItemsAsync(userId, Category, accessToken, Endpoint, FieldName, items, GetWatchedAtValue, cancellationToken, trackUnmatched: true),
             items => _payloadBuilder.PushItemsRemoveAsync(userId, Category, accessToken, RemoveEndpoint, items, cancellationToken),
             valueChanged: (known, item) => known.WatchedAt != item.WatchedAt,
             cancellationToken,
             allowRemovals,
-            isPhantom: item => item.Type == "episode" && snapshot.IsImplausibleEpisode(item.Ids, item.Season, item.Episode)).ConfigureAwait(false);
+            isPhantom: item => item.Type == "episode" && snapshot.IsImplausibleEpisode(item.Ids, item.Season, item.Episode),
+            findInLibrary: snapshot.Find,
+            keepDeleted: true).ConfigureAwait(false);
     }
 
     /// <summary>
@@ -105,9 +108,13 @@ public class WatchedSync
     /// <param name="userId">The Emby user.</param>
     /// <param name="accessToken">A valid MDBList access token.</param>
     /// <param name="record">The single item's current state.</param>
+    /// <param name="userCleared">
+    /// Whether the user marked the item unwatched just now, rather than it being
+    /// saved for another reason (e.g. a play stopped partway).
+    /// </param>
     /// <param name="cancellationToken">The cancellation token.</param>
     /// <returns>What happened: not mappable, no-op, added, or removed.</returns>
-    public async Task<PushOutcome> PushSingleAsync(Guid userId, string accessToken, SnapshotItem record, CancellationToken cancellationToken)
+    public async Task<PushOutcome> PushSingleAsync(Guid userId, string accessToken, SnapshotItem record, bool userCleared, CancellationToken cancellationToken)
     {
         var key = CanonicalKey(record);
         if (key is null)
@@ -118,6 +125,12 @@ public class WatchedSync
         var known = await _stateStore.GetKnownItemsAsync(userId, Category, cancellationToken).ConfigureAwait(false);
         known.TryGetValue(key, out var knownItem);
 
+        // Started again and not finished: still the watch MDBList has
+        if (IsRewatchInProgress(record, knownItem))
+        {
+            return PushOutcome.NoOp;
+        }
+
         if (record.Played)
         {
             var item = BuildKnownItem(record);
@@ -126,13 +139,21 @@ public class WatchedSync
                 return PushOutcome.NoOp;
             }
 
-            await _payloadBuilder.PushItemsAsync(userId, Category, accessToken, Endpoint, FieldName, [item], GetWatchedAtValue, cancellationToken).ConfigureAwait(false);
+            await _payloadBuilder.PushItemsAsync(userId, Category, accessToken, Endpoint, FieldName, [item], GetWatchedAtValue, cancellationToken, trackUnmatched: true).ConfigureAwait(false);
             _logger.Debug("MDBList Sync: live push marked {0} watched", Describe(record));
             return PushOutcome.Added;
         }
 
         if (knownItem is null)
         {
+            return PushOutcome.NoOp;
+        }
+
+        if (knownItem.MissingSince is not null && !userCleared)
+        {
+            // Deleted, and back as a new copy that starts unwatched: not a
+            // change to send (see SyncPayloadBuilder.SplitMissing)
+            await _stateStore.MergeKnownItemsAsync(userId, Category, new Dictionary<string, KnownSyncItem>(), [key], cancellationToken).ConfigureAwait(false);
             return PushOutcome.NoOp;
         }
 
@@ -201,28 +222,220 @@ public class WatchedSync
             return await PullFullAsync(userId, accessToken, user, snapshot, serverTime, trusted: false, cancellationToken, seed: true).ConfigureAwait(false);
         }
 
+        // Items an earlier pull couldn't apply are retried alone, on a
+        // trusted run: an unwatch retry reads "not on MDBList's list", the
+        // same shape as a full pull's removals
+        var retried = 0;
+        if (trusted)
+        {
+            var retry = await _stateStore.GetRetryItemsAsync(userId, Category, cancellationToken).ConfigureAwait(false);
+            if (retry.Count > 0)
+            {
+                retried = await PullRetryAsync(userId, accessToken, user, snapshot, serverTime, retry, cancellationToken).ConfigureAwait(false);
+            }
+        }
+
+        PullResult result;
         if (trusted && await _stateStore.GetFullReconcilePendingAsync(userId, Category, cancellationToken).ConfigureAwait(false))
         {
             _logger.Debug("MDBList Sync: watched pull for user {0} has held removals from an earlier run - running full pull", user.Name);
-            return await PullFullAsync(userId, accessToken, user, snapshot, serverTime, trusted, cancellationToken).ConfigureAwait(false);
+            result = await PullFullAsync(userId, accessToken, user, snapshot, serverTime, trusted, cancellationToken).ConfigureAwait(false);
         }
-
-        var journal = await _apiClient.FetchJournalAsync(accessToken, since, JournalPageSize, cancellationToken).ConfigureAwait(false);
-        if (journal.RequiresFullSync)
+        else
         {
-            _logger.Debug(
-                "MDBList Sync: watched pull cursor {0} for user {1} is outside journal retention - running full pull",
-                since,
-                user.Name);
-            return await PullFullAsync(userId, accessToken, user, snapshot, serverTime, trusted, cancellationToken).ConfigureAwait(false);
+            var journal = await _apiClient.FetchJournalAsync(accessToken, since, JournalPageSize, cancellationToken).ConfigureAwait(false);
+            if (journal.RequiresFullSync)
+            {
+                _logger.Debug(
+                    "MDBList Sync: watched pull cursor {0} for user {1} is outside journal retention - running full pull",
+                    since,
+                    user.Name);
+                result = await PullFullAsync(userId, accessToken, user, snapshot, serverTime, trusted, cancellationToken).ConfigureAwait(false);
+            }
+            else
+            {
+                _logger.Debug(
+                    "MDBList Sync: watched pull cursor {0} for user {1} - running incremental pull ({2} journal entries)",
+                    since,
+                    user.Name,
+                    journal.Entries.Count);
+                result = await PullIncrementalAsync(userId, user, journal.Entries, snapshot, serverTime, cancellationToken).ConfigureAwait(false);
+            }
         }
 
-        _logger.Debug(
-            "MDBList Sync: watched pull cursor {0} for user {1} - running incremental pull ({2} journal entries)",
-            since,
-            user.Name,
-            journal.Entries.Count);
-        return await PullIncrementalAsync(userId, user, journal.Entries, snapshot, serverTime, cancellationToken).ConfigureAwait(false);
+        result.PulledApplied += retried;
+        return result;
+    }
+
+    /// <summary>
+    /// Every id key MDBList's list names: each entry under all of its ids, as
+    /// the library snapshot indexes them.
+    /// </summary>
+    /// <param name="data">MDBList's watched list.</param>
+    /// <returns>The index keys.</returns>
+    internal static HashSet<string> RemoteIndexKeys(SyncItemsResult data)
+    {
+        var keys = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var entry in data.Movies)
+        {
+            if (entry.Movie?.Ids is { } ids)
+            {
+                keys.UnionWith(ItemKeys.AllMovieIndexKeys(ids));
+            }
+        }
+
+        foreach (var entry in data.Episodes)
+        {
+            if (entry.Episode?.Show?.Ids is { } showIds)
+            {
+                keys.UnionWith(ItemKeys.AllEpisodeIndexKeys(showIds, entry.Episode.Season, entry.Episode.Number));
+            }
+
+            if (entry.Episode?.Ids is { } episodeIds)
+            {
+                keys.UnionWith(ItemKeys.AllEpisodeIdIndexKeys(episodeIds));
+            }
+        }
+
+        return keys;
+    }
+
+    /// <summary>
+    /// Whether any of the item's ids is on MDBList's list -- not just the one
+    /// the list was matched to the library by.
+    /// </summary>
+    /// <param name="record">The library item.</param>
+    /// <param name="remoteKeys">See <see cref="RemoteIndexKeys"/>.</param>
+    /// <returns>True if the list has the item.</returns>
+    internal static bool IsListedRemotely(SnapshotItem record, HashSet<string> remoteKeys)
+    {
+        if (record.Type == "movie")
+        {
+            return ItemKeys.AllMovieIndexKeys(record.Ids).Any(remoteKeys.Contains);
+        }
+
+        return ItemKeys.AllEpisodeIndexKeys(record.Ids, record.Season, record.EpisodeNumber).Any(remoteKeys.Contains)
+            || (record.EpisodeIds is not null && ItemKeys.AllEpisodeIdIndexKeys(record.EpisodeIds).Any(remoteKeys.Contains));
+    }
+
+    /// <summary>
+    /// What a retry of <paramref name="retry"/> applies: a watch for each
+    /// stored item on MDBList's list, and an unwatch for each stored refused
+    /// unwatch the list no longer has. No other item is in it, and no item
+    /// whose watched state changed in Emby since it was stored (see
+    /// <see cref="RetryStillApplies"/>).
+    /// </summary>
+    /// <param name="snapshot">The library snapshot.</param>
+    /// <param name="data">MDBList's watched list.</param>
+    /// <param name="retry">The stored retry items, keyed by canonical id.</param>
+    /// <returns>Each item to apply, whether it's a watch, and the remote watch date.</returns>
+    internal static List<(SnapshotItem Record, bool Watch, string? WatchedAt)> PlanRetry(LibrarySnapshot snapshot, SyncItemsResult data, IReadOnlyDictionary<string, RetryItem> retry)
+    {
+        var plan = new List<(SnapshotItem Record, bool Watch, string? WatchedAt)>();
+        var listed = new HashSet<string>(StringComparer.Ordinal);
+
+        foreach (var entry in data.Movies)
+        {
+            var ids = entry.Movie?.Ids;
+            var match = ids is null || ids.IsEmpty ? null : snapshot.FindMovie(ids);
+            var key = match is null ? null : CanonicalKey(match);
+            if (key is not null && retry.TryGetValue(key, out var item) && listed.Add(key) && RetryStillApplies(match!, item))
+            {
+                plan.Add((match!, true, entry.LastWatchedAt));
+            }
+        }
+
+        foreach (var entry in data.Episodes)
+        {
+            var showIds = entry.Episode?.Show?.Ids;
+            var match = showIds is null || showIds.IsEmpty
+                ? null
+                : snapshot.FindEpisode(showIds, entry.Episode?.Season, entry.Episode?.Number, entry.Episode?.Ids);
+            var key = match is null ? null : CanonicalKey(match);
+            if (key is not null && retry.TryGetValue(key, out var item) && listed.Add(key) && RetryStillApplies(match!, item))
+            {
+                plan.Add((match!, true, entry.LastWatchedAt));
+            }
+        }
+
+        foreach (var record in snapshot.Movies.Concat(snapshot.Episodes))
+        {
+            var key = CanonicalKey(record);
+            if (key is not null && retry.TryGetValue(key, out var item) && item.Unwatch && listed.Add(key) && RetryStillApplies(record, item))
+            {
+                plan.Add((record, false, null));
+            }
+        }
+
+        return plan;
+    }
+
+    /// <summary>
+    /// Whether Emby still has the item as it was when the pulled change was
+    /// stored for a retry. A change since -- a rewatch, an unwatch -- is newer
+    /// than the stored one, and the push sends it. Without this check, a
+    /// retried unwatch, dated by the server at the retry, would clear a
+    /// rewatch MDBList's list doesn't show (not sent, or listed under ids the
+    /// library doesn't match). An entry stored before the state was recorded
+    /// can't be checked: its watch is retried as before (the remote date
+    /// still loses to a newer local play), its unwatch is dropped.
+    /// </summary>
+    /// <param name="record">The library item, as this run's snapshot has it.</param>
+    /// <param name="item">The stored retry item.</param>
+    /// <returns>True if the retry may apply.</returns>
+    internal static bool RetryStillApplies(SnapshotItem record, RetryItem item)
+    {
+        if (item.LocalPlayCount is not { } playCount)
+        {
+            return !item.Unwatch;
+        }
+
+        var stored = new LocalWatchState(item.LocalPlayed ?? playCount > 0, playCount, item.LocalLastPlayed);
+        return !HasChangedSince(stored, new LocalWatchState(record.Played, record.PlayCount, record.LastPlayedDate));
+    }
+
+    /// <summary>
+    /// A retry item for a pulled watched change that couldn't be applied,
+    /// carrying the state Emby had then.
+    /// </summary>
+    /// <param name="unwatch">Whether the change was an unwatch.</param>
+    /// <param name="state">Emby's state when the change couldn't be applied.</param>
+    /// <returns>The retry item.</returns>
+    private static RetryItem WatchedRetry(bool unwatch, LocalWatchState state)
+    {
+        return new RetryItem { Unwatch = unwatch, LocalPlayed = state.Played, LocalPlayCount = state.PlayCount, LocalLastPlayed = state.LastPlayed };
+    }
+
+    /// <summary>
+    /// Retries the items an earlier pull couldn't apply, and only them (see
+    /// <see cref="PlanRetry"/>). A second refusal isn't kept: one item that
+    /// is always refused would otherwise be fetched for on every trusted run.
+    /// </summary>
+    private async Task<int> PullRetryAsync(Guid userId, string accessToken, User user, LibrarySnapshot snapshot, string? serverTime, Dictionary<string, RetryItem> retry, CancellationToken cancellationToken)
+    {
+        var data = await _apiClient.FetchSyncItemsAsync(accessToken, Endpoint, mediatype: null, since: null, extended: null, JournalPageSize, cancellationToken)
+            .ConfigureAwait(false);
+
+        var changes = new PulledStateChanges();
+        var applied = 0;
+        try
+        {
+            foreach (var (record, watch, watchedAt) in PlanRetry(snapshot, data, retry))
+            {
+                if (ApplyWatched(user, record, watch ? "active" : "removed", watch ? watchedAt : serverTime ?? NowIso(), changes))
+                {
+                    applied++;
+                }
+            }
+        }
+        finally
+        {
+            await PersistPulledStateAsync(userId, changes, CancellationToken.None).ConfigureAwait(false);
+        }
+
+        await _stateStore.RemoveRetryItemsAsync(userId, Category, retry.Keys.ToList(), cancellationToken).ConfigureAwait(false);
+        _logger.Debug("MDBList Sync: watched pull for user {0} retried {1} items, applied {2}", user.Name, retry.Count, applied);
+        return applied;
     }
 
     private async Task<PullResult> PullFullAsync(Guid userId, string accessToken, User user, LibrarySnapshot snapshot, string? serverTime, bool trusted, CancellationToken cancellationToken, bool seed = false)
@@ -337,7 +550,17 @@ public class WatchedSync
             locallyWatched.Clear();
         }
 
-        var candidateRemovals = locallyWatched.Where(w => !matchedKeys.Contains(w.Key)).ToList();
+        // A title in the library twice (e.g. one entry with only a TMDb id,
+        // one with only an IMDb id) is matched to just one of them above:
+        // any of its ids on the list counts it as listed, so the other isn't
+        // unwatched.
+        // A title MDBList answered not_found for when it was pushed isn't on
+        // the list because MDBList can't list it, not because it was unwatched.
+        var remoteKeys = RemoteIndexKeys(data);
+        var unmatched = await _stateStore.GetUnmatchedAsync(userId, Category, cancellationToken).ConfigureAwait(false);
+        var candidateRemovals = locallyWatched
+            .Where(w => !matchedKeys.Contains(w.Key) && !IsListedRemotely(w.Record, remoteKeys) && !unmatched.Contains(w.Key))
+            .ToList();
         var holdRemovals = candidateRemovals.Count > 0
             && ShouldHoldPullRemovals(data.Movies.Count + data.Episodes.Count, candidateRemovals.Count, locallyWatched.Count, trusted);
 
@@ -375,8 +598,13 @@ public class WatchedSync
         // re-run this full pull (and hold again) until a trusted run came
         // along. The held removals aren't dropped -- the pending flag makes
         // the next trusted run (see PullAsync) redo this full reconcile.
-        await _stateStore.SetSyncedAtAsync(userId, Category, serverTime ?? NowIso(), cancellationToken).ConfigureAwait(false);
+        //
+        // Set before the cursor moves, so an interrupted run can't leave the
+        // cursor past what still needs deciding. Only held removals need
+        // another full pull; an item this pull couldn't apply is retried alone.
+        await _stateStore.AddRetryItemsAsync(userId, Category, changes.Retry, cancellationToken).ConfigureAwait(false);
         await _stateStore.SetFullReconcilePendingAsync(userId, Category, holdRemovals, cancellationToken).ConfigureAwait(false);
+        await _stateStore.SetSyncedAtAsync(userId, Category, serverTime ?? NowIso(), cancellationToken).ConfigureAwait(false);
 
         return holdRemovals
             ? new PullResult { PulledApplied = applied, Mode = "full", SkippedRemove = candidateRemovals.Count }
@@ -514,7 +742,14 @@ public class WatchedSync
         }
 
         await PersistPulledStateAsync(userId, changes, cancellationToken).ConfigureAwait(false);
+        // The cursor moves past entries left unapplied (a refused save, or a
+        // remote watch no push makes up for): the next trusted run retries
+        // just those items. Stored first, so an interrupted run can't move
+        // the cursor without them.
+        await _stateStore.AddRetryItemsAsync(userId, Category, changes.Retry, cancellationToken).ConfigureAwait(false);
+
         await _stateStore.SetSyncedAtAsync(userId, Category, serverTime ?? NowIso(), cancellationToken).ConfigureAwait(false);
+
         return new PullResult { PulledApplied = applied, Mode = "incremental" };
     }
 
@@ -560,16 +795,21 @@ public class WatchedSync
     {
         // This pull may already have changed the item (watched, then unwatched,
         // in one batch): compare against that, not the pre-pull snapshot.
-        var (localPlayCount, localTs) = changes.Current.TryGetValue(record.ItemId, out var current)
+        var local = changes.Current.TryGetValue(record.ItemId, out var current)
             ? current
-            : (record.PlayCount, record.LastPlayedDate);
+            : new LocalWatchState(record.Played, record.PlayCount, record.LastPlayedDate);
+        // Watched is the played flag, not the play count: Emby counts a play
+        // when it starts, so a play stopped partway leaves a count on an
+        // item that isn't watched -- and its date mustn't outweigh a watch
+        // MDBList has from somewhere else.
+        var (localWatched, localPlayCount, localTs) = (local.Played, local.PlayCount, local.LastPlayed);
         var remoteTs = ParseTimestamp(remoteAt);
         var removed = status == "removed";
         var key = CanonicalKey(record);
 
-        if (!ShouldApplyRemoteWatched(removed, localPlayCount, localTs, remoteTs))
+        if (!ShouldApplyRemoteWatched(removed, localWatched, localTs, remoteTs))
         {
-            if (removed && localPlayCount <= 0 && key is not null)
+            if (removed && !localWatched && key is not null)
             {
                 // Already unwatched here (e.g. by an earlier, interrupted pull):
                 // still record it as synced
@@ -583,24 +823,41 @@ public class WatchedSync
         // Record what this change makes MDBList and Emby agree on, for the
         // known-items state: without it the next push diffs a pulled watch as a
         // new local one and pushes it back -- undoing a later remote unwatch.
-        // A save Emby refused (logged) leaves both sides as they were: not
-        // recorded as synced, so nothing is pushed back; a full pull retries it
-        // (an incremental one has moved past it).
+        // A save Emby refused (logged), or an item gone since the snapshot,
+        // leaves both sides as they were: not recorded as synced, so nothing
+        // is pushed back. A refused save is retried once, alone, on the next
+        // trusted run (an incremental pull has moved past it). An
+        // item whose watched state changed in Emby after the snapshot is
+        // skipped too: that change is newer than anything decided here, and
+        // the push sends it -- a watch or a new date (the diff compares
+        // dates), or an unwatch. The one change no push carries is a remote
+        // watch skipped for an item still unwatched here, whose position or
+        // date only moved: a retry decides that again, where an item not
+        // marked played lets the remote watch apply. A retry would get the others
+        // wrong -- a remote unwatch comes back dated by the server, newer than
+        // the local play, and a local unwatch carries no date to win with.
         if (removed)
         {
-            if (!SetWatched(user, record.ItemId, played: false, playCount: 0, lastPlayedDate: null).Saved)
+            var (outcome, savedLastPlayed, found) = SetWatched(user, record, local, played: false, playCount: 0, lastPlayedDate: null);
+            if (outcome != WriteOutcome.Saved)
             {
+                if (outcome is WriteOutcome.Failed && key is not null)
+                {
+                    changes.Retry[key] = WatchedRetry(unwatch: true, found);
+                }
+
                 return false;
             }
 
-            changes.Current[record.ItemId] = (0, localTs);
+            // As Emby stored it, read back: later entries for the item compare against it
+            changes.Current[record.ItemId] = new LocalWatchState(false, 0, savedLastPlayed);
             if (key is not null)
             {
                 changes.Removed.Add(key);
                 changes.Upserts.Remove(key);
             }
         }
-        else if (IsAlreadyWatchedAt(localPlayCount, localTs, remoteTs))
+        else if (IsAlreadyWatchedAt(localWatched, localTs, remoteTs))
         {
             // Already exactly this in Emby: skip the write, or every full
             // pull rewrites the user data of the whole watched library
@@ -614,13 +871,18 @@ public class WatchedSync
         }
         else
         {
-            var (saved, savedLastPlayed) = SetWatched(user, record.ItemId, played: true, playCount: Math.Max(localPlayCount, 1), lastPlayedDate: remoteTs ?? localTs);
-            if (!saved)
+            var (outcome, savedLastPlayed, found) = SetWatched(user, record, local, played: true, playCount: Math.Max(localPlayCount, 1), lastPlayedDate: LaterOf(remoteTs, localTs));
+            if (outcome != WriteOutcome.Saved)
             {
+                if (key is not null && (outcome is WriteOutcome.Failed || outcome is WriteOutcome.ChangedLocallyStillUnwatched))
+                {
+                    changes.Retry[key] = WatchedRetry(unwatch: false, found);
+                }
+
                 return false;
             }
 
-            changes.Current[record.ItemId] = (Math.Max(localPlayCount, 1), savedLastPlayed);
+            changes.Current[record.ItemId] = new LocalWatchState(true, Math.Max(localPlayCount, 1), savedLastPlayed);
             if (key is not null)
             {
                 // Built from what Emby now reports, the same way the next push
@@ -638,13 +900,13 @@ public class WatchedSync
     /// with the same LastPlayedDate to the second (MDBList's precision) -- so
     /// applying it would be a no-op write.
     /// </summary>
-    /// <param name="localPlayCount">The local item's current play count.</param>
+    /// <param name="localWatched">Whether the local item is marked played.</param>
     /// <param name="localTs">The local item's <c>LastPlayedDate</c>, if any.</param>
     /// <param name="remoteTs">The remote row's timestamp, if any.</param>
     /// <returns>True if nothing would change locally.</returns>
-    internal static bool IsAlreadyWatchedAt(int localPlayCount, DateTimeOffset? localTs, DateTimeOffset? remoteTs)
+    internal static bool IsAlreadyWatchedAt(bool localWatched, DateTimeOffset? localTs, DateTimeOffset? remoteTs)
     {
-        return localPlayCount > 0
+        return localWatched
             && localTs.HasValue
             && remoteTs.HasValue
             && localTs.Value.UtcTicks / TimeSpan.TicksPerSecond == remoteTs.Value.UtcTicks / TimeSpan.TicksPerSecond;
@@ -657,15 +919,19 @@ public class WatchedSync
     /// is unit-testable without a live <c>IUserDataManager</c>.
     /// </summary>
     /// <param name="removed">Whether the remote row is a removal.</param>
-    /// <param name="localPlayCount">The local item's current play count.</param>
+    /// <param name="localWatched">
+    /// Whether the local item is marked played. Not its play count, which
+    /// Emby raises when a play starts: an item played partway isn't watched,
+    /// and the date of that play mustn't keep a remote watch from applying.
+    /// </param>
     /// <param name="localTs">The local item's <c>LastPlayedDate</c>, if any.</param>
     /// <param name="remoteTs">The remote row's effective timestamp, if any.</param>
     /// <returns>True if the remote state should be applied locally.</returns>
-    internal static bool ShouldApplyRemoteWatched(bool removed, int localPlayCount, DateTimeOffset? localTs, DateTimeOffset? remoteTs)
+    internal static bool ShouldApplyRemoteWatched(bool removed, bool localWatched, DateTimeOffset? localTs, DateTimeOffset? remoteTs)
     {
         if (removed)
         {
-            if (localPlayCount <= 0)
+            if (!localWatched)
             {
                 return false;
             }
@@ -673,28 +939,89 @@ public class WatchedSync
             return !(localTs.HasValue && remoteTs.HasValue && localTs > remoteTs);
         }
 
-        return !(localPlayCount > 0 && localTs.HasValue && remoteTs.HasValue && localTs > remoteTs);
+        return !(localWatched && localTs.HasValue && remoteTs.HasValue && localTs > remoteTs);
     }
 
-    /// <returns>Whether it saved (a missing item counts as saved, as before), and the item's LastPlayedDate as Emby stored it, read back after saving.</returns>
-    private (bool Saved, DateTimeOffset? LastPlayedDate) SetWatched(User user, Guid itemId, bool played, int playCount, DateTimeOffset? lastPlayedDate)
+    /// <summary>
+    /// The later of two dates, either of which may be missing: the date a
+    /// pulled watch writes. A remote watch applied over an item played
+    /// partway since keeps that newer date, so the item doesn't seem played
+    /// longer ago than it was.
+    /// </summary>
+    /// <param name="a">One date.</param>
+    /// <param name="b">The other.</param>
+    /// <returns>The later one, or whichever is given.</returns>
+    internal static DateTimeOffset? LaterOf(DateTimeOffset? a, DateTimeOffset? b)
     {
+        return a is { } x && b is { } y ? (x >= y ? x : y) : a ?? b;
+    }
+
+    /// <summary>
+    /// Whether an item's watched state differs from what a pull decided on --
+    /// e.g. re-watched, or marked unwatched, in Emby after the snapshot. The
+    /// date is compared to the second, MDBList's precision.
+    /// </summary>
+    /// <param name="expected">The state the pull's decision was based on.</param>
+    /// <param name="current">The item's state in Emby now.</param>
+    /// <returns>True if the item changed since.</returns>
+    internal static bool HasChangedSince(LocalWatchState expected, LocalWatchState current)
+    {
+        return expected.Played != current.Played
+            || expected.PlayCount != current.PlayCount
+            || expected.LastPlayed?.UtcTicks / TimeSpan.TicksPerSecond != current.LastPlayed?.UtcTicks / TimeSpan.TicksPerSecond;
+    }
+
+    /// <param name="user">The Emby user.</param>
+    /// <param name="record">The item, as the snapshot saw it.</param>
+    /// <param name="expected">The state the decision to write was based on: written only if Emby still has it.</param>
+    /// <param name="played">The played flag to write.</param>
+    /// <param name="playCount">The play count to write.</param>
+    /// <param name="lastPlayedDate">The last-played date to write, or null to leave it.</param>
+    /// <returns>
+    /// What happened, the item's LastPlayedDate as Emby stored it (read back
+    /// after saving), and the state Emby had before the write: what a retry
+    /// of a write not done applies against.
+    /// </returns>
+    private (WriteOutcome Outcome, DateTimeOffset? LastPlayedDate, LocalWatchState Found) SetWatched(User user, SnapshotItem record, LocalWatchState expected, bool played, int playCount, DateTimeOffset? lastPlayedDate)
+    {
+        var itemId = record.ItemId;
+        // Gone since the snapshot (deleted, or replaced by an upgrade under a
+        // new id): nothing was written, so not saved -- recording its key as
+        // synced would let a later push remove the watch from MDBList for a
+        // replacement item that was never marked watched (issue #10)
         var item = _libraryManager.GetItemById(itemId);
         if (item is null)
         {
-            return (true, lastPlayedDate);
+            _logger.Debug("MDBList Sync: watched pull skipped {0} - no longer in the library", Describe(record));
+            return (WriteOutcome.Missing, lastPlayedDate, expected);
         }
 
         // GetUserData can hand back Emby's cached instance: what's changed on
         // it is put back if the save fails, or the cache would show it
         var userData = _userDataManager.GetUserData(user, item) ?? new UserItemData { Key = item.UserDataKey };
         var (oldPlayed, oldPlayCount, oldLastPlayed) = (userData.Played, userData.PlayCount, userData.LastPlayedDate);
+        var found = new LocalWatchState(oldPlayed, oldPlayCount, oldLastPlayed);
+
+        // The decision was made against the snapshot (or this pull's own
+        // earlier write); a change in Emby since then is newer, so it wins
+        // over the remote one -- deciding again on the fresh state instead
+        // would let an older remote watch undo an unwatch, which carries no
+        // timestamp to win with (issue #10). Narrows the window to this read
+        // and the save below; doesn't close it.
+        if (HasChangedSince(expected, found))
+        {
+            _logger.Debug("MDBList Sync: watched pull skipped {0} - changed in Emby since the library snapshot", Describe(record));
+            var stillUnwatched = played && !expected.Played && !oldPlayed;
+            return (stillUnwatched ? WriteOutcome.ChangedLocallyStillUnwatched : WriteOutcome.ChangedLocally, lastPlayedDate, found);
+        }
+
         userData.Played = played;
         userData.PlayCount = playCount;
 
         // Only overwrite when we have a real value -- on removal this
-        // leaves it untouched, matching Emby's own "mark unplayed"
-        // behavior rather than forcing an empty/invalid date onto the item.
+        // leaves the date of the last play in place (Emby's own "mark
+        // unplayed" clears it). With the play count at 0 the item reads as
+        // unwatched either way.
         if (lastPlayedDate.HasValue)
         {
             userData.LastPlayedDate = lastPlayedDate;
@@ -703,10 +1030,10 @@ public class WatchedSync
         if (!UserDataWriter.TrySave(_userDataManager, _logger, user, item, userData))
         {
             (userData.Played, userData.PlayCount, userData.LastPlayedDate) = (oldPlayed, oldPlayCount, oldLastPlayed);
-            return (false, lastPlayedDate);
+            return (WriteOutcome.Failed, lastPlayedDate, found);
         }
 
-        return (true, _userDataManager.GetUserData(user, item)?.LastPlayedDate ?? userData.LastPlayedDate);
+        return (WriteOutcome.Saved, _userDataManager.GetUserData(user, item)?.LastPlayedDate ?? userData.LastPlayedDate, found);
     }
 
     private async Task PersistPulledStateAsync(Guid userId, PulledStateChanges changes, CancellationToken cancellationToken)
@@ -773,35 +1100,59 @@ public class WatchedSync
         return item.WatchedAt is null ? null : JsonValue.Create(item.WatchedAt);
     }
 
-    private static Dictionary<string, KnownSyncItem> CurrentWatchedItems(LibrarySnapshot snapshot)
+    /// <summary>
+    /// Whether a title MDBList has as watched was started again since and not
+    /// finished: a play was counted after the synced watch (Emby counts and
+    /// dates a play when it starts), and the item isn't marked played or has
+    /// a resume position. Such a play isn't a new watch -- its date is when
+    /// it started -- and isn't an unwatch either: Emby's own "mark unplayed"
+    /// resets the play count and date, which this doesn't match. (Jellyfin
+    /// also clears the played flag whenever a play starts.) The synced watch
+    /// stands until the play finishes or the item is unwatched.
+    /// </summary>
+    /// <param name="record">The item's current state.</param>
+    /// <param name="known">What was last synced for it, if anything.</param>
+    /// <returns>True if the synced watch should be kept as it is.</returns>
+    internal static bool IsRewatchInProgress(SnapshotItem record, KnownSyncItem? known)
+    {
+        if (known is null || record.PlayCount <= 0 || (record.Played && record.PlaybackPositionTicks <= 0) || record.LastPlayedDate is not { } lastPlayed)
+        {
+            return false;
+        }
+
+        // Known dates are UTC to the second, in this fixed format: compared as text
+        var lastPlayedSecond = lastPlayed.UtcDateTime.ToString("yyyy-MM-ddTHH:mm:ss", CultureInfo.InvariantCulture);
+        return known.WatchedAt is null || string.CompareOrdinal(lastPlayedSecond, known.WatchedAt) > 0;
+    }
+
+    /// <summary>
+    /// The items to have as watched on MDBList: each one marked played, and
+    /// each one started again and not finished, at the watch last synced for
+    /// it (see <see cref="IsRewatchInProgress"/>).
+    /// </summary>
+    /// <param name="snapshot">The library snapshot.</param>
+    /// <param name="known">The items last synced, keyed by canonical id.</param>
+    /// <returns>The watched items, keyed by canonical id.</returns>
+    internal static Dictionary<string, KnownSyncItem> CurrentWatchedItems(LibrarySnapshot snapshot, IReadOnlyDictionary<string, KnownSyncItem> known)
     {
         var items = new Dictionary<string, KnownSyncItem>(StringComparer.Ordinal);
 
-        foreach (var movie in snapshot.Movies)
+        foreach (var record in snapshot.Movies.Concat(snapshot.Episodes))
         {
-            if (!movie.Played)
+            var key = CanonicalKey(record);
+            if (key is null)
             {
                 continue;
             }
 
-            var key = ItemKeys.CanonicalMovieKey(movie.Ids);
-            if (key is not null)
+            known.TryGetValue(key, out var knownItem);
+            if (IsRewatchInProgress(record, knownItem))
             {
-                items[key] = BuildKnownItem(movie);
+                items[key] = knownItem!;
             }
-        }
-
-        foreach (var episode in snapshot.Episodes)
-        {
-            if (!episode.Played)
+            else if (record.Played)
             {
-                continue;
-            }
-
-            var key = ItemKeys.CanonicalEpisodeKey(episode.Ids, episode.Season, episode.EpisodeNumber);
-            if (key is not null)
-            {
-                items[key] = BuildKnownItem(episode);
+                items[key] = BuildKnownItem(record);
             }
         }
 
@@ -819,9 +1170,49 @@ public class WatchedSync
         public HashSet<string> Removed { get; } = new(StringComparer.Ordinal);
 
         /// <summary>
-        /// Gets each item's play count and last-played date as this pull left it,
-        /// for later entries in the same batch.
+        /// Gets each item's watched state as this pull left it, for later
+        /// entries in the same batch.
         /// </summary>
-        public Dictionary<Guid, (int PlayCount, DateTimeOffset? LastPlayed)> Current { get; } = new();
+        public Dictionary<Guid, LocalWatchState> Current { get; } = new();
+
+        /// <summary>
+        /// Gets the items left for the next trusted run to retry alone: a save
+        /// Emby refused, or a remote watch skipped for an item still unwatched
+        /// in Emby (see ApplyWatched).
+        /// </summary>
+        public Dictionary<string, RetryItem> Retry { get; } = new(StringComparer.Ordinal);
     }
+}
+
+/// <summary>
+/// An item's watched state in Emby, as a pull compares and writes it.
+/// </summary>
+/// <param name="Played">Whether it's marked played.</param>
+/// <param name="PlayCount">Its play count.</param>
+/// <param name="LastPlayed">Its last-played date, if any.</param>
+internal readonly record struct LocalWatchState(bool Played, int PlayCount, DateTimeOffset? LastPlayed);
+
+/// <summary>
+/// What a pull's write to an item's watched state did.
+/// </summary>
+internal enum WriteOutcome
+{
+    /// <summary>Written.</summary>
+    Saved,
+
+    /// <summary>Not written: the item is no longer in the library.</summary>
+    Missing,
+
+    /// <summary>Not written: the item changed in Emby since the decision was made.</summary>
+    ChangedLocally,
+
+    /// <summary>
+    /// Not written: as <see cref="ChangedLocally"/>, but the write was a watch
+    /// and the item is unwatched both then and now (only its position or date
+    /// moved), so no push carries that watch to make up for it.
+    /// </summary>
+    ChangedLocallyStillUnwatched,
+
+    /// <summary>Not written: Emby refused the save (logged).</summary>
+    Failed,
 }

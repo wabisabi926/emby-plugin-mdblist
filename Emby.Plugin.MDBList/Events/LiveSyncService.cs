@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
@@ -121,7 +122,8 @@ public class LiveSyncService
         // Taken now, not in the background task: that may wait out a sync
         // first, and this save is the moment the playback ended
         DateTimeOffset? finishedAt = pushWatched && e.SaveReason == UserDataSaveReason.PlaybackFinished ? DateTimeOffset.UtcNow : null;
-        _ = Task.Run(() => HandleAsync(e.User, e.Item, e.UserData, pushWatched, pushRating, finishedAt));
+        var userCleared = e.SaveReason is UserDataSaveReason.TogglePlayed or UserDataSaveReason.UpdateUserRating;
+        _ = Task.Run(() => HandleAsync(e.User, e.Item, e.UserData, pushWatched, pushRating, finishedAt, userCleared));
     }
 
     /// <summary>
@@ -137,7 +139,7 @@ public class LiveSyncService
         return played && positionTicks == 0;
     }
 
-    private async Task HandleAsync(User user, BaseItem item, UserItemData userData, bool pushWatched, bool pushRating, DateTimeOffset? finishedAt)
+    private async Task HandleAsync(User user, BaseItem item, UserItemData userData, bool pushWatched, bool pushRating, DateTimeOffset? finishedAt, bool userCleared = false)
     {
         var userId = user.Id;
         var handle = _orchestrator.TryLock();
@@ -190,17 +192,22 @@ public class LiveSyncService
 
             if (pushWatched)
             {
-                await _watchedSync.PushSingleAsync(userId, accessToken, record, CancellationToken.None).ConfigureAwait(false);
+                await _watchedSync.PushSingleAsync(userId, accessToken, record, userCleared, CancellationToken.None).ConfigureAwait(false);
             }
 
             if (pushRating)
             {
-                await _ratingsSync.PushSingleAsync(userId, accessToken, record, CancellationToken.None).ConfigureAwait(false);
+                await _ratingsSync.PushSingleAsync(userId, accessToken, record, userCleared, CancellationToken.None).ConfigureAwait(false);
             }
         }
         catch (MDBListApiException ex)
         {
             _logger.Debug("MDBList live push failed: {0}", ex.Message);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            // The sync state couldn't be read: the next full sync sends this change
+            _logger.Warn("MDBList live push for {0} failed: {1}", item.Name, ex.Message);
         }
     }
 
@@ -267,6 +274,7 @@ public class LiveSyncService
                 Played = userData.Played,
                 PlayCount = userData.PlayCount,
                 LastPlayedDate = userData.LastPlayedDate,
+                PlaybackPositionTicks = userData.PlaybackPositionTicks,
                 Rating = userData.Rating,
                 DateCreated = episode.DateCreated,
             };
@@ -287,6 +295,7 @@ public class LiveSyncService
             Played = userData.Played,
             PlayCount = userData.PlayCount,
             LastPlayedDate = userData.LastPlayedDate,
+            PlaybackPositionTicks = userData.PlaybackPositionTicks,
             Rating = userData.Rating,
             DateCreated = item.DateCreated,
         };

@@ -27,12 +27,34 @@ the current progress every 15 minutes while playing.
 A movie or episode played to the end is marked watched on MDBList at the
 time playback finished, not when it started.
 
+A play counts on MDBList only when it stops at or past 80%; a pause keeps
+the position to resume from, and a play already recorded in the last 24
+hours isn't recorded again.
+
 ## Sync
 
 An item Emby can't save watched status or a rating for is skipped with an
 error in the log naming the item, and the rest of the sync carries on.
-That item stays out of sync until it's changed again, or until a full
-reconciliation (e.g. after reconnecting the account).
+The next sync tries that item once more, on its own (for watched status,
+the daily one or "Sync now"), unless you've changed it in Emby since --
+that change is sent to MDBList instead. If Emby refuses it again, it stays
+out of sync until it's changed again.
+
+A change you make in Emby isn't overwritten by what a sync pulls from
+MDBList before it's sent, including one made while a sync is running: it's
+sent to MDBList on the next sync.
+
+Deleting a title from Emby leaves its watched status and rating on MDBList;
+only the collection follows what's in the library. Marking it unwatched, or
+clearing its rating, while it's in the library does remove it from MDBList.
+
+Starting a watched title again and stopping partway leaves it as MDBList
+has it: the rewatch is sent when you finish it.
+
+A full sync (for example after the server was off for over a month)
+unwatches in Emby only titles MDBList's watched list doesn't have. It
+leaves alone titles MDBList couldn't identify when they were sent
+(recorded from 1.1.21 on), and a second library entry of a listed title.
 
 ## Languages
 

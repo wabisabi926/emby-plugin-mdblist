@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
 using System.Text.Json;
 using System.Text.Json.Serialization;
@@ -40,6 +41,11 @@ namespace Emby.Plugin.MDBList.Sync;
 public sealed class SyncStateStore : IDisposable
 {
     private const string FileName = "sync_state.json";
+
+    // How many times a read that fails (not for a missing file) is tried
+    private const int ReadAttempts = 3;
+
+    private static readonly TimeSpan ReadRetryDelay = TimeSpan.FromMilliseconds(200);
 
     // Every collection/dictionary in SyncStateFile's object graph is exposed
     // get-only to satisfy CA2227/CA1002 -- but System.Text.Json does NOT
@@ -154,6 +160,133 @@ public sealed class SyncStateStore : IDisposable
     {
         await MutateAsync(
             file => GetCategoryState(GetOrCreateUserState(file, userId), category).FullReconcilePending = pending,
+            cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Gets the items a pull couldn't apply, for the next pull to retry alone.
+    /// </summary>
+    /// <param name="userId">The Emby user.</param>
+    /// <param name="category">The sync category.</param>
+    /// <param name="cancellationToken">The cancellation token.</param>
+    /// <returns>A copy of the retry items, keyed by canonical id.</returns>
+    public async Task<Dictionary<string, RetryItem>> GetRetryItemsAsync(Guid userId, SyncCategory category, CancellationToken cancellationToken)
+    {
+        await _lock.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            var file = await EnsureLoadedAsync(cancellationToken).ConfigureAwait(false);
+            return TryGetUserState(file, userId, out var userState)
+                ? new Dictionary<string, RetryItem>(GetCategoryState(userState, category).RetryItems, StringComparer.Ordinal)
+                : new Dictionary<string, RetryItem>(StringComparer.Ordinal);
+        }
+        finally
+        {
+            _lock.Release();
+        }
+    }
+
+    /// <summary>
+    /// Adds items a pull couldn't apply, for the next pull to retry alone.
+    /// </summary>
+    /// <param name="userId">The Emby user.</param>
+    /// <param name="category">The sync category.</param>
+    /// <param name="items">The items, keyed by canonical id.</param>
+    /// <param name="cancellationToken">The cancellation token.</param>
+    /// <returns>A task representing the asynchronous operation.</returns>
+    public async Task AddRetryItemsAsync(Guid userId, SyncCategory category, IReadOnlyDictionary<string, RetryItem> items, CancellationToken cancellationToken)
+    {
+        if (items.Count == 0)
+        {
+            return;
+        }
+
+        await MutateAsync(
+            file =>
+            {
+                var state = GetCategoryState(GetOrCreateUserState(file, userId), category);
+                foreach (var (key, item) in items)
+                {
+                    state.RetryItems[key] = item;
+                }
+            },
+            cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Removes the retry items a retry handled -- just those, so one added
+    /// meanwhile stays.
+    /// </summary>
+    /// <param name="userId">The Emby user.</param>
+    /// <param name="category">The sync category.</param>
+    /// <param name="keys">The canonical ids to remove.</param>
+    /// <param name="cancellationToken">The cancellation token.</param>
+    /// <returns>A task representing the asynchronous operation.</returns>
+    public async Task RemoveRetryItemsAsync(Guid userId, SyncCategory category, IReadOnlyCollection<string> keys, CancellationToken cancellationToken)
+    {
+        if (keys.Count == 0)
+        {
+            return;
+        }
+
+        await MutateAsync(
+            file =>
+            {
+                var state = GetCategoryState(GetOrCreateUserState(file, userId), category);
+                foreach (var key in keys)
+                {
+                    state.RetryItems.Remove(key);
+                }
+            },
+            cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Gets the items MDBList answered not_found for when they were pushed.
+    /// </summary>
+    /// <param name="userId">The Emby user.</param>
+    /// <param name="category">The sync category.</param>
+    /// <param name="cancellationToken">The cancellation token.</param>
+    /// <returns>A copy of their canonical ids.</returns>
+    public async Task<HashSet<string>> GetUnmatchedAsync(Guid userId, SyncCategory category, CancellationToken cancellationToken)
+    {
+        await _lock.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            var file = await EnsureLoadedAsync(cancellationToken).ConfigureAwait(false);
+            return TryGetUserState(file, userId, out var userState)
+                ? new HashSet<string>(GetCategoryState(userState, category).Unmatched, StringComparer.Ordinal)
+                : new HashSet<string>(StringComparer.Ordinal);
+        }
+        finally
+        {
+            _lock.Release();
+        }
+    }
+
+    /// <summary>
+    /// Records which pushed items MDBList answered not_found for, and which it found.
+    /// </summary>
+    /// <param name="userId">The Emby user.</param>
+    /// <param name="category">The sync category.</param>
+    /// <param name="added">Canonical ids MDBList couldn't identify.</param>
+    /// <param name="removed">Canonical ids MDBList identified.</param>
+    /// <param name="cancellationToken">The cancellation token.</param>
+    /// <returns>A task representing the asynchronous operation.</returns>
+    public async Task UpdateUnmatchedAsync(Guid userId, SyncCategory category, IReadOnlyCollection<string> added, IReadOnlyCollection<string> removed, CancellationToken cancellationToken)
+    {
+        if (added.Count == 0 && removed.Count == 0)
+        {
+            return;
+        }
+
+        await MutateAsync(
+            file =>
+            {
+                var state = GetCategoryState(GetOrCreateUserState(file, userId), category);
+                state.Unmatched.ExceptWith(removed);
+                state.Unmatched.UnionWith(added);
+            },
             cancellationToken).ConfigureAwait(false);
     }
 
@@ -369,18 +502,48 @@ public sealed class SyncStateStore : IDisposable
 
     private async Task<SyncStateFile> LoadFromDiskAsync(CancellationToken cancellationToken)
     {
+        for (var attempt = 1; ; attempt++)
+        {
+            try
+            {
+                using var stream = File.OpenRead(_filePath);
+                var loaded = await JsonSerializer.DeserializeAsync<SyncStateFile>(stream, SerializerOptions, cancellationToken).ConfigureAwait(false);
+                return loaded ?? new SyncStateFile();
+            }
+            catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
+            {
+                // No file yet: the first sync
+                return new SyncStateFile();
+            }
+            catch (JsonException)
+            {
+                // Not state at all: kept aside for a look, and the next sync
+                // starts over from MDBList
+                MoveAside();
+                return new SyncStateFile();
+            }
+            catch (Exception ex) when ((ex is IOException or UnauthorizedAccessException) && attempt < ReadAttempts)
+            {
+                // E.g. briefly locked by a backup or virus scan: tried again.
+                // Past the last attempt the error is thrown, failing this
+                // operation -- starting over from an empty state instead would
+                // be written over the real one by the next change, losing what
+                // was synced: an unwatch or un-rate not sent yet would then come
+                // back from MDBList.
+                await Task.Delay(ReadRetryDelay, cancellationToken).ConfigureAwait(false);
+            }
+        }
+    }
+
+    private void MoveAside()
+    {
         try
         {
-            using var stream = File.OpenRead(_filePath);
-            var loaded = await JsonSerializer.DeserializeAsync<SyncStateFile>(stream, SerializerOptions, cancellationToken).ConfigureAwait(false);
-            return loaded ?? new SyncStateFile();
+            File.Move(_filePath, _filePath + ".corrupt-" + DateTime.UtcNow.ToString("yyyyMMddHHmmss", CultureInfo.InvariantCulture), overwrite: true);
         }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException)
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
-            // No file yet (first run) or an unreadable one -- start fresh
-            // rather than fail the whole plugin; a corrupt state file forces
-            // a full reconciliation on the next sync, which is safe by design.
-            return new SyncStateFile();
+            // Best effort: it holds nothing usable either way
         }
     }
 
