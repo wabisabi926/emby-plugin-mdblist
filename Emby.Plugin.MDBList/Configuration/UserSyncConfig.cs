@@ -31,6 +31,12 @@ public class UserSyncConfig
     public long ExpiresAt { get; set; }
 
     /// <summary>
+    /// Gets or sets an id made each time an account is connected, which tells
+    /// sync state of an earlier one. Empty for one connected before 1.1.23.
+    /// </summary>
+    public string LinkId { get; set; } = string.Empty;
+
+    /// <summary>
     /// Gets or sets a value indicating whether Emby's thumbs-up/down
     /// (from the stock web UI's like/dislike button) should be ignored
     /// rather than pushed as a 10 or 1 rating. That button always writes
@@ -63,6 +69,12 @@ public class UserSyncConfig
     /// costs database queries per item on every sync run.
     /// </summary>
     public bool CollectionMediaInfoEnabled { get; set; }
+
+    /// <summary>
+    /// Gets or sets a value indicating whether positions paused at on other
+    /// devices are pulled from MDBList. Off by default.
+    /// </summary>
+    public bool ResumePointsEnabled { get; set; }
 
     /// <summary>
     /// Gets or sets a value indicating whether a full sync run should follow

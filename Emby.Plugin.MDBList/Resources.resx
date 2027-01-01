@@ -24,6 +24,9 @@
   <data name="Status_Connection" xml:space="preserve">
     <value>Connection</value>
   </data>
+  <data name="Status_LoginExpired" xml:space="preserve">
+    <value>The MDBList login has expired. If "Sync now" doesn't renew it, disconnect and connect again.</value>
+  </data>
   <data name="Status_NotConnected" xml:space="preserve">
     <value>Not connected.</value>
   </data>
@@ -84,6 +87,12 @@
   <data name="Opt_Scrobbling_Desc" xml:space="preserve">
     <value>Reports playback progress to MDBList in real time as you watch, independent of watched-status sync above.</value>
   </data>
+  <data name="Opt_ResumePoints_Name" xml:space="preserve">
+    <value>Resume points from MDBList</value>
+  </data>
+  <data name="Opt_ResumePoints_Desc" xml:space="preserve">
+    <value>Lets you continue here what you paused on another device. Off by default. Checked every 15 minutes; watched titles are left alone.</value>
+  </data>
   <data name="Opt_IgnoreThumb_Name" xml:space="preserve">
     <value>Ignore thumbs-up/down as ratings</value>
   </data>
@@ -136,28 +145,31 @@
     <value>MDBList Sync</value>
   </data>
   <data name="Task_Sync_Desc" xml:space="preserve">
-    <value>Full push-and-pull reconciliation of watched status, ratings, and collection with MDBList.</value>
+    <value>Full push-and-pull reconciliation of watched status, ratings, and collection with MDBList. Runs by itself once a day, with the activity check.</value>
   </data>
   <data name="Task_Activity_Name" xml:space="preserve">
     <value>MDBList Activity Check</value>
   </data>
   <data name="Task_Activity_Desc" xml:space="preserve">
-    <value>Checks MDBList for new activity and pulls watched-status/ratings changes if anything changed.</value>
+    <value>Checks MDBList for new activity and pulls watched-status/ratings changes if anything changed. Once a day it does a full sync.</value>
   </data>
   <data name="Summary_Watched" xml:space="preserve">
-    <value>watched push +{0}/-{1}{2} pull {3}{4} ({5})</value>
+    <value>watched push +{0}/-{1} pull {2} ({3})</value>
   </data>
   <data name="Summary_Ratings" xml:space="preserve">
-    <value>ratings push +{0}/-{1}{2} pull {3} ({4})</value>
+    <value>ratings push +{0}/-{1} pull {2} ({3})</value>
   </data>
   <data name="Summary_Collection" xml:space="preserve">
     <value>collection push +{0}/-{1}{2}</value>
   </data>
+  <data name="Summary_ResumePoints" xml:space="preserve">
+    <value>resume points {0}</value>
+  </data>
+  <data name="Summary_ResumePointsFailed" xml:space="preserve">
+    <value>resume points failed, see log</value>
+  </data>
   <data name="Summary_PushSkipped" xml:space="preserve">
     <value> ({0} skipped)</value>
-  </data>
-  <data name="Summary_PullSkipped" xml:space="preserve">
-    <value> ({0} unwatch skipped)</value>
   </data>
   <data name="Summary_WatchedSkipped" xml:space="preserve">
     <value>watched skipped</value>
@@ -179,12 +191,6 @@
   </data>
   <data name="Summary_Mode_Incremental" xml:space="preserve">
     <value>incremental</value>
-  </data>
-  <data name="Summary_PullOnly_Watched" xml:space="preserve">
-    <value>watched pull {0}{1} ({2})</value>
-  </data>
-  <data name="Summary_PullOnly_Ratings" xml:space="preserve">
-    <value>ratings pull {0} ({1})</value>
   </data>
   <data name="Summary_ActivityPrefix" xml:space="preserve">
     <value>activity check: {0}</value>

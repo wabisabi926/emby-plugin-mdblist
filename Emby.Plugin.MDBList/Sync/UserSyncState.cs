@@ -1,3 +1,4 @@
+using System;
 using System.Collections.Generic;
 
 namespace Emby.Plugin.MDBList.Sync;
@@ -7,6 +8,12 @@ namespace Emby.Plugin.MDBList.Sync;
 /// </summary>
 public class UserSyncState
 {
+    /// <summary>
+    /// Gets or sets which link to an MDBList account this is of, see
+    /// <see cref="Configuration.UserSyncConfig.LinkId"/>.
+    /// </summary>
+    public string LinkId { get; set; } = string.Empty;
+
     /// <summary>
     /// Gets the watched-status sync state.
     /// </summary>
@@ -27,6 +34,12 @@ public class UserSyncState
     /// checked against -- gates the cheap incremental-pull check.
     /// </summary>
     public Dictionary<string, string> LastActivitiesSeen { get; } = new();
+
+    /// <summary>
+    /// Gets or sets when the last full sync that may also remove titles from
+    /// the collection finished. Null before the first one.
+    /// </summary>
+    public DateTime? FullSyncAt { get; set; }
 
     /// <summary>
     /// Gets or sets the structured summary of the most recent sync run (full

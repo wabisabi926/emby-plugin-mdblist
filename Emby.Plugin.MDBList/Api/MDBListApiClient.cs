@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
@@ -7,6 +8,7 @@ using System.Net;
 using System.Net.Http;
 using System.Net.Http.Json;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using System.Text.Json.Serialization;
 using System.Threading;
 using System.Threading.Tasks;
@@ -42,6 +44,9 @@ namespace Emby.Plugin.MDBList.Api;
 /// </summary>
 public class MDBListApiClient
 {
+    // Doesn't count toward the daily limit
+    private const string FreeEndpoint = "/sync/last_activities";
+
     private const string BaseUrl = "https://api.mdblist.com";
 
     /// <summary>
@@ -55,6 +60,18 @@ public class MDBListApiClient
     /// daily quota's "retry after midnight UTC" (which can be many hours).
     /// </summary>
     private static readonly TimeSpan MaxAutoRetryDelay = TimeSpan.FromSeconds(310);
+
+    /// <summary>
+    /// After reaching the daily limit nothing is synced until it's reset, with
+    /// one try an hour: a new supporter needn't wait for midnight UTC.
+    /// </summary>
+    private static readonly TimeSpan MaxLimitPause = TimeSpan.FromHours(1);
+
+    /// <summary>
+    /// The access tokens whose daily limit was reached, until when, and what
+    /// MDBList said. Static, as there can be more than one client.
+    /// </summary>
+    private static readonly ConcurrentDictionary<string, (DateTime Until, string Message)> Limits = new(StringComparer.Ordinal);
 
     /// <summary>
     /// Fallback wait for a 429 that, unexpectedly, carries no
@@ -98,6 +115,18 @@ public class MDBListApiClient
     }
 
     /// <summary>
+    /// For when the user asks for a sync: it's tried whatever was said before.
+    /// </summary>
+    public static void ForgetLimits() => Limits.Clear();
+
+    /// <summary>
+    /// Whether the daily limit was reached, so that syncing now would fail.
+    /// </summary>
+    /// <param name="accessToken">An MDBList access token.</param>
+    /// <returns>True until the next try.</returns>
+    public static bool IsLimited(string accessToken) => LimitOf(accessToken) is not null;
+
+    /// <summary>
     /// Fetches /sync/last_activities -- the cheap per-bucket watermark check.
     /// </summary>
     /// <param name="accessToken">A valid MDBList access token.</param>
@@ -105,7 +134,7 @@ public class MDBListApiClient
     /// <returns>The parsed activity buckets.</returns>
     public async Task<LastActivities> FetchLastActivitiesAsync(string accessToken, CancellationToken cancellationToken)
     {
-        var data = await RequestAsync<LastActivities>(accessToken, "GET", "/sync/last_activities", null, null, cancellationToken)
+        var data = await RequestAsync<LastActivities>(accessToken, "GET", FreeEndpoint, null, null, cancellationToken)
             .ConfigureAwait(false);
 
         if (data is null || string.IsNullOrEmpty(data.ServerTime))
@@ -114,6 +143,18 @@ public class MDBListApiClient
         }
 
         return data;
+    }
+
+    /// <summary>
+    /// Fetches /sync/playback -- every title paused partway. One page has them all.
+    /// </summary>
+    /// <param name="accessToken">A valid MDBList access token.</param>
+    /// <param name="cancellationToken">The cancellation token.</param>
+    /// <returns>The resume points.</returns>
+    public async Task<IReadOnlyList<PlaybackEntry>> FetchPlaybackAsync(string accessToken, CancellationToken cancellationToken)
+    {
+        return await RequestAsync<List<PlaybackEntry>>(accessToken, "GET", "/sync/playback", null, null, cancellationToken).ConfigureAwait(false)
+            ?? throw new MDBListApiException("Malformed response from /sync/playback");
     }
 
     /// <summary>
@@ -249,6 +290,34 @@ public class MDBListApiClient
     }
 
     /// <summary>
+    /// Asks what MDBList has for some titles.
+    /// </summary>
+    /// <param name="accessToken">A valid MDBList access token.</param>
+    /// <param name="mediatype">"movie" or "episode".</param>
+    /// <param name="provider">"imdb" (movies only), "tmdb" or "tvdb".</param>
+    /// <param name="ids">Their ids from that provider, an episode's its own; at most 100.</param>
+    /// <param name="cancellationToken">The cancellation token.</param>
+    /// <returns>Those MDBList knows, also if not watched or rated.</returns>
+    public async Task<SyncStateResult> FetchSyncStateAsync(string accessToken, string mediatype, string provider, IReadOnlyCollection<string> ids, CancellationToken cancellationToken)
+    {
+        return await RequestAsync<SyncStateResult>(accessToken, "POST", $"/sync/state/{mediatype}/{provider}", null, new { ids }, cancellationToken)
+            .ConfigureAwait(false) ?? new SyncStateResult();
+    }
+
+    internal async Task<JsonObject> WriteBatchAsync(string accessToken, string endpoint, JsonObject payload, CancellationToken cancellationToken)
+    {
+        var body = await PushSyncItemsAsync(accessToken, endpoint, payload, cancellationToken).ConfigureAwait(false);
+        try
+        {
+            return JsonNode.Parse(body) as JsonObject ?? throw new MDBListApiException($"Invalid write result for {endpoint}");
+        }
+        catch (JsonException ex)
+        {
+            throw new MDBListApiException($"Invalid write result for {endpoint}", ex);
+        }
+    }
+
+    /// <summary>
     /// Pushes a sync payload (add or remove) to a /sync/* POST endpoint.
     /// </summary>
     /// <param name="accessToken">A valid MDBList access token.</param>
@@ -263,6 +332,22 @@ public class MDBListApiClient
     public async Task<string> PushSyncItemsAsync(string accessToken, string endpoint, object payload, CancellationToken cancellationToken, bool retryRateLimit = true)
     {
         return await RequestRawAsync(accessToken, "POST", endpoint, null, payload, cancellationToken, retryRateLimit).ConfigureAwait(false);
+    }
+
+    private static (DateTime Until, string Message)? LimitOf(string accessToken)
+    {
+        if (!Limits.TryGetValue(accessToken, out var limit))
+        {
+            return null;
+        }
+
+        if (limit.Until > DateTime.UtcNow)
+        {
+            return limit;
+        }
+
+        Limits.TryRemove(accessToken, out _);
+        return null;
     }
 
     private async Task<T?> RequestAsync<T>(
@@ -297,6 +382,12 @@ public class MDBListApiClient
         if (string.IsNullOrEmpty(accessToken))
         {
             throw new MDBListApiException("Not authenticated");
+        }
+
+        var counts = endpoint.StartsWith("/sync/", StringComparison.Ordinal) && endpoint != FreeEndpoint;
+        if (counts && LimitOf(accessToken) is { } limit)
+        {
+            throw new MDBListApiException(limit.Message, HttpStatusCode.TooManyRequests, limit.Until - DateTime.UtcNow);
         }
 
         var url = BaseUrl + endpoint;
@@ -339,47 +430,50 @@ public class MDBListApiClient
                 options.RequestHttpContent = JsonContent.Create(jsonBody);
             }
 
-            HttpResponseInfo response;
+            HttpStatusCode status;
+            Dictionary<string, string>? headers;
+            string text;
             try
             {
-                response = await _httpClient.SendAsync(options, method).ConfigureAwait(false);
-            }
-            catch (HttpRequestException ex)
-            {
-                throw new MDBListApiException(ex.Message, ex);
-            }
-            catch (IOException ex)
-            {
-                throw new MDBListApiException(ex.Message, ex);
-            }
-
-            using (response)
-            {
+                using var response = await _httpClient.SendAsync(options, method).ConfigureAwait(false);
                 using var reader = new StreamReader(response.Content);
-                var text = await reader.ReadToEndAsync(cancellationToken).ConfigureAwait(false);
-
-                if (response.StatusCode >= HttpStatusCode.OK && response.StatusCode < HttpStatusCode.MultipleChoices)
-                {
-                    return text;
-                }
-
-                var truncated = text.Length <= 200 ? text : text[..200];
-
-                if (response.StatusCode == HttpStatusCode.TooManyRequests)
-                {
-                    var serverRetryAfter = ParseRetryAfter(response.Headers);
-                    var retryAfter = serverRetryAfter ?? DefaultRetryAfterDelay;
-                    if (retryRateLimit && attempt < MaxRateLimitRetries && retryAfter <= MaxAutoRetryDelay)
-                    {
-                        await Task.Delay(retryAfter, cancellationToken).ConfigureAwait(false);
-                        continue;
-                    }
-
-                    throw new MDBListApiException($"API Error 429: {truncated}", HttpStatusCode.TooManyRequests, serverRetryAfter);
-                }
-
-                throw new MDBListApiException($"API Error {(int)response.StatusCode}: {truncated}", response.StatusCode, retryAfter: null);
+                text = await reader.ReadToEndAsync(cancellationToken).ConfigureAwait(false);
+                (status, headers) = (response.StatusCode, response.Headers);
             }
+            catch (Exception ex) when (ex is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
+            {
+                // Emby's client is closed source: whatever it throws, a timeout
+                // too, is a request that failed
+                throw new MDBListApiException(ex.Message, ex);
+            }
+
+            if (status >= HttpStatusCode.OK && status < HttpStatusCode.MultipleChoices)
+            {
+                return text;
+            }
+
+            var truncated = text.Length <= 200 ? text : text[..200];
+
+            if (status == HttpStatusCode.TooManyRequests)
+            {
+                var serverRetryAfter = ParseRetryAfter(headers);
+                var retryAfter = serverRetryAfter ?? DefaultRetryAfterDelay;
+                if (retryRateLimit && attempt < MaxRateLimitRetries && retryAfter <= MaxAutoRetryDelay)
+                {
+                    await Task.Delay(retryAfter, cancellationToken).ConfigureAwait(false);
+                    continue;
+                }
+
+                var message = $"API Error 429: {truncated}";
+                if (counts && retryAfter > MaxAutoRetryDelay)
+                {
+                    Limits[accessToken] = (DateTime.UtcNow + (retryAfter < MaxLimitPause ? retryAfter : MaxLimitPause), message);
+                }
+
+                throw new MDBListApiException(message, HttpStatusCode.TooManyRequests, serverRetryAfter);
+            }
+
+            throw new MDBListApiException($"API Error {(int)status}: {truncated}", status, retryAfter: null);
         }
     }
 

@@ -45,6 +45,8 @@ public class Resources
 
     public static string Status_NotConnected => Get(nameof(Status_NotConnected));
 
+    public static string Status_LoginExpired => Get(nameof(Status_LoginExpired));
+
     public static string Status_LastRun => Get(nameof(Status_LastRun));
 
     public static string Status_NoSyncRun => Get(nameof(Status_NoSyncRun));
@@ -82,6 +84,10 @@ public class Resources
     public static string Opt_Scrobbling_Name => Get(nameof(Opt_Scrobbling_Name));
 
     public static string Opt_Scrobbling_Desc => Get(nameof(Opt_Scrobbling_Desc));
+
+    public static string Opt_ResumePoints_Name => Get(nameof(Opt_ResumePoints_Name));
+
+    public static string Opt_ResumePoints_Desc => Get(nameof(Opt_ResumePoints_Desc));
 
     public static string Opt_IgnoreThumb_Name => Get(nameof(Opt_IgnoreThumb_Name));
 
@@ -129,9 +135,11 @@ public class Resources
 
     public static string Summary_Collection => Get(nameof(Summary_Collection));
 
-    public static string Summary_PushSkipped => Get(nameof(Summary_PushSkipped));
+    public static string Summary_ResumePoints => Get(nameof(Summary_ResumePoints));
 
-    public static string Summary_PullSkipped => Get(nameof(Summary_PullSkipped));
+    public static string Summary_ResumePointsFailed => Get(nameof(Summary_ResumePointsFailed));
+
+    public static string Summary_PushSkipped => Get(nameof(Summary_PushSkipped));
 
     public static string Summary_WatchedSkipped => Get(nameof(Summary_WatchedSkipped));
 
@@ -146,10 +154,6 @@ public class Resources
     public static string Summary_Mode_Full => Get(nameof(Summary_Mode_Full));
 
     public static string Summary_Mode_Incremental => Get(nameof(Summary_Mode_Incremental));
-
-    public static string Summary_PullOnly_Watched => Get(nameof(Summary_PullOnly_Watched));
-
-    public static string Summary_PullOnly_Ratings => Get(nameof(Summary_PullOnly_Ratings));
 
     public static string Summary_ActivityPrefix => Get(nameof(Summary_ActivityPrefix));
 

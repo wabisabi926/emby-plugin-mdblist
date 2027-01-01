@@ -34,20 +34,27 @@ internal static class RunSummaryText
             return Get(nameof(Resources.Summary_EmptyLibrary), culture);
         }
 
-        var parts = new List<string>(3);
+        var parts = new List<string>(4);
         if (summary.Watched is not null)
         {
-            parts.Add(FormatWatched(summary.Watched, summary.IsActivityCheck, culture));
+            parts.Add(FormatTwoWay(summary.Watched, nameof(Resources.Summary_Watched), nameof(Resources.Summary_WatchedSkipped), culture));
         }
 
         if (summary.Ratings is not null)
         {
-            parts.Add(FormatRatings(summary.Ratings, summary.IsActivityCheck, culture));
+            parts.Add(FormatTwoWay(summary.Ratings, nameof(Resources.Summary_Ratings), nameof(Resources.Summary_RatingsSkipped), culture));
         }
 
         if (summary.Collection is not null)
         {
             parts.Add(FormatCollection(summary.Collection, culture));
+        }
+
+        if (summary.ResumePoints is not null)
+        {
+            parts.Add(summary.ResumePoints.PulledApplied is { } applied
+                ? F(culture, nameof(Resources.Summary_ResumePoints), applied)
+                : Get(nameof(Resources.Summary_ResumePointsFailed), culture));
         }
 
         var text = string.Join(Get(nameof(Resources.Summary_Separator), culture), parts);
@@ -56,58 +63,12 @@ internal static class RunSummaryText
             : text;
     }
 
-    private static string FormatWatched(CategoryRunSummary category, bool isActivity, CultureInfo? culture)
+    private static string FormatTwoWay(CategoryRunSummary category, string key, string skippedKey, CultureInfo? culture)
     {
-        if (category.Skipped)
-        {
-            return Get(nameof(Resources.Summary_WatchedSkipped), culture);
-        }
-
-        if (isActivity)
-        {
-            return F(
-                culture,
-                nameof(Resources.Summary_PullOnly_Watched),
-                category.PulledApplied,
-                SkippedSuffix(category.PullSkippedRemove, nameof(Resources.Summary_PullSkipped), culture),
-                Mode(category.Mode, culture));
-        }
-
-        return F(
-            culture,
-            nameof(Resources.Summary_Watched),
-            category.PushedAdd,
-            category.PushedRemove,
-            SkippedSuffix(category.PushSkippedRemove, nameof(Resources.Summary_PushSkipped), culture),
-            category.PulledApplied,
-            SkippedSuffix(category.PullSkippedRemove, nameof(Resources.Summary_PullSkipped), culture),
-            Mode(category.Mode, culture));
-    }
-
-    private static string FormatRatings(CategoryRunSummary category, bool isActivity, CultureInfo? culture)
-    {
-        if (category.Skipped)
-        {
-            return Get(nameof(Resources.Summary_RatingsSkipped), culture);
-        }
-
-        if (isActivity)
-        {
-            return F(
-                culture,
-                nameof(Resources.Summary_PullOnly_Ratings),
-                category.PulledApplied,
-                Mode(category.Mode, culture));
-        }
-
-        return F(
-            culture,
-            nameof(Resources.Summary_Ratings),
-            category.PushedAdd,
-            category.PushedRemove,
-            SkippedSuffix(category.PushSkippedRemove, nameof(Resources.Summary_PushSkipped), culture),
-            category.PulledApplied,
-            Mode(category.Mode, culture));
+        return category.Skipped
+            ? Get(skippedKey, culture)
+            : F(culture, key, category.PushedAdd, category.PushedRemove, category.PulledApplied, Mode(category.Mode, culture))
+                + SkippedSuffix(category.Rejected, nameof(Resources.Summary_PushSkipped), culture);
     }
 
     private static string FormatCollection(CategoryRunSummary category, CultureInfo? culture)
@@ -122,7 +83,7 @@ internal static class RunSummaryText
             nameof(Resources.Summary_Collection),
             category.PushedAdd,
             category.PushedRemove,
-            SkippedSuffix(category.PushSkippedRemove, nameof(Resources.Summary_PushSkipped), culture));
+            SkippedSuffix((category.PushSkippedRemove ?? 0) + category.Rejected, nameof(Resources.Summary_PushSkipped), culture));
     }
 
     private static string SkippedSuffix(int? count, string key, CultureInfo? culture)

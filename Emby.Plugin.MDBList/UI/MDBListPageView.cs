@@ -159,6 +159,7 @@ public class MDBListPageView : PluginPageView
             config.CollectionEnabled = Options.CollectionEnabled;
             config.CollectionMediaInfoEnabled = Options.CollectionMediaInfoEnabled;
             config.ScrobblingEnabled = Options.ScrobblingEnabled;
+            config.ResumePointsEnabled = Options.ResumePointsEnabled;
             config.IgnoreThumbRatings = Options.IgnoreThumbRatings;
             config.SyncAfterLibraryScan = Options.SyncAfterLibraryScan;
             plugin!.SaveConfiguration();
@@ -181,8 +182,11 @@ public class MDBListPageView : PluginPageView
         var config = Plugin.Instance?.Configuration.Users.FirstOrDefault(u => u.EmbyUserId == userId);
         var connected = config is not null && !string.IsNullOrEmpty(config.AccessToken);
 
-        opts.ConnectionStatus.StatusText = connected ? T(nameof(Resources.Msg_Connected)) : T(nameof(Resources.Status_NotConnected));
-        opts.ConnectionStatus.Status = connected ? ItemStatus.Succeeded : ItemStatus.Unavailable;
+        var expired = connected && config!.ExpiresAt != 0 && DateTimeOffset.UtcNow.ToUnixTimeSeconds() > config.ExpiresAt;
+
+        opts.ConnectionStatus.StatusText = expired ? T(nameof(Resources.Status_LoginExpired))
+            : connected ? T(nameof(Resources.Msg_Connected)) : T(nameof(Resources.Status_NotConnected));
+        opts.ConnectionStatus.Status = expired ? ItemStatus.Failed : connected ? ItemStatus.Succeeded : ItemStatus.Unavailable;
 
         opts.DeviceCode.IsVisible = false;
         opts.VerifyLink.IsVisible = false;
@@ -199,6 +203,7 @@ public class MDBListPageView : PluginPageView
         opts.CollectionEnabled = config?.CollectionEnabled ?? true;
         opts.CollectionMediaInfoEnabled = config?.CollectionMediaInfoEnabled ?? false;
         opts.ScrobblingEnabled = config?.ScrobblingEnabled ?? true;
+        opts.ResumePointsEnabled = config?.ResumePointsEnabled ?? false;
         opts.IgnoreThumbRatings = config?.IgnoreThumbRatings ?? true;
         opts.SyncAfterLibraryScan = config?.SyncAfterLibraryScan ?? true;
 
@@ -343,8 +348,8 @@ public class MDBListPageView : PluginPageView
         try
         {
             // allowRemovals: true -- explicit user intent, foreground, user
-            // is watching -- same trust level as the 24h timer.
-            outcome = await _orchestrator.RunAsync(userId, allowRemovals: true, CancellationToken.None).ConfigureAwait(false);
+            // is watching -- same trust level as the daily full sync.
+            outcome = await _orchestrator.RunAsync(userId, allowRemovals: true, TimeSpan.Zero, CancellationToken.None).ConfigureAwait(false);
         }
         catch (Exception ex)
         {
